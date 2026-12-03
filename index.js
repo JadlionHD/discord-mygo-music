@@ -1,6 +1,7 @@
 // discord-mygo-music: Discord Rich Presence plugin for MyGo Music
-// 100% Native Architecture: Zero Node.js, Bun, or Deno required.
-// Windows (PowerShell + WinRT), Linux (Python 3 + MPRIS2), macOS (Swift + MediaRemote).
+// The bridge is one Go binary, built per platform: bin/dcmygom.exe on Windows,
+// bin/dcmygom elsewhere. It reads what MyGo plays and keeps a Discord activity
+// in step over Discord's local IPC.
 
 const t = (typeof host !== "undefined" && host.t) ? host.t : (str) => str;
 const DEFAULT_CLIENT_ID = "631447533323026432";
@@ -18,136 +19,58 @@ function addLog(msg) {
   console.log(`[discord-mygo-music] ${msg}`);
 }
 
+function getPlatform() {
+  return (typeof host !== "undefined" && host.platform) ? host.platform : "windows";
+}
+
+// Only the extension follows the platform: a program on Windows is an .exe,
+// and a program elsewhere is not.
+function bridgeFileName() {
+  return getPlatform() === "windows" ? "dcmygom.exe" : "dcmygom";
+}
+
+function bridgePath() {
+  return `bin/${bridgeFileName()}`;
+}
+
 function getNativeConfig() {
-  const platform = (typeof host !== "undefined" && host.platform) ? host.platform : "windows";
+  const platform = getPlatform();
 
   if (platform === "windows") {
     return {
-      name: "Windows Native Engine",
-      runtimeInfo: "PowerShell 5.1+ (.NET NamedPipe & WinRT GSMTC)",
-      cmd: "powershell.exe",
-      scriptName: "bridge-windows.ps1",
-      makeArgs: (scriptPath, clientId, isDebug) => [
-        "-ExecutionPolicy", "Bypass",
-        "-NoProfile",
-        "-Command",
-        `& { $p = '${scriptPath}'; if (-not (Test-Path $p)) { $p = Join-Path $env:APPDATA 'MyGo Music\\plugins\\discord-mygo-music-dev\\bridge-windows.ps1' }; if (-not (Test-Path $p)) { $p = Join-Path $env:APPDATA 'MyGo Music\\plugins\\discord-mygo-music\\bridge-windows.ps1' }; if (-not (Test-Path $p)) { $p = 'bridge-windows.ps1' }; & $p '${clientId}' ${isDebug ? '-debug' : ''} }`
-      ]
+      name: "Go Native Engine",
+      runtimeInfo: "Go binary (Win32 named pipe, MyGo session queue)",
+      makeArgs: (clientId, isDebug) => [clientId, ...(isDebug ? ["-debug"] : [])]
     };
   }
 
   if (platform === "darwin") {
     return {
-      name: "macOS Native Engine",
-      runtimeInfo: "Swift & MediaRemote Framework",
-      cmd: "swift",
-      scriptName: "bridge-macos.swift",
-      makeArgs: (scriptPath, clientId, isDebug) => [
-        scriptPath,
-        clientId,
-        ...(isDebug ? ["-debug"] : [])
-      ]
+      name: "Go Native Engine",
+      runtimeInfo: "Go binary (Unix domain socket, MyGo session queue)",
+      makeArgs: (clientId, isDebug) => [clientId, ...(isDebug ? ["-debug"] : [])]
     };
   }
 
-  // Linux default
   return {
-    name: "Linux Native Engine",
-    runtimeInfo: "Python 3 & MPRIS2 playerctl",
-    cmd: "python3",
-    scriptName: "bridge-linux.py",
-    makeArgs: (scriptPath, clientId, isDebug) => [
-      scriptPath,
-      clientId,
-      ...(isDebug ? ["-debug"] : [])
-    ]
+    name: "Go Native Engine",
+    runtimeInfo: "Go binary (Unix domain socket, MPRIS2 via playerctl)",
+    makeArgs: (clientId, isDebug) => [clientId, ...(isDebug ? ["-debug"] : [])]
   };
 }
 
-let cachedBaseDir = null;
-
-// Dynamically query user app data / home directory without hardcoding any username
-async function queryBaseDir(cfg) {
-  if (cachedBaseDir) return cachedBaseDir;
-  try {
-    const platform = (typeof host !== "undefined" && host.platform) ? host.platform : "windows";
-    let cmd = cfg.cmd;
-    let args = [];
-
-    if (platform === "windows") {
-      args = ["-NoProfile", "-Command", "[Console]::WriteLine($env:APPDATA)"];
-    } else if (platform === "darwin") {
-      args = ["-e", 'import Foundation; print(FileManager.default.homeDirectoryForCurrentUser.path + "/Library/Application Support")'];
-    } else {
-      args = ["-c", "import os; print(os.environ.get('XDG_CONFIG_HOME', os.path.expanduser('~/.config')))\""];
-    }
-
-    const proc = host.spawn(cmd, args);
-    proc.closeStdin();
-    const line = await proc.readLine();
-    while ((await proc.readLine()) !== null) {}
-    await proc.wait();
-    if (line && line.trim()) {
-      cachedBaseDir = line.trim();
-      return cachedBaseDir;
-    }
-  } catch (err) {
-    addLog(`Base directory query notice: ${err.message}`);
-  }
-  return "";
+// The bridge ships in the plugin's own bin folder. A path without a separator
+// is looked up on PATH, so the folder is spelled out when the host says where
+// the plugin is.
+function resolveBridgePath() {
+  const dir = (typeof host !== "undefined" && host.dir) ? host.dir : "";
+  if (!dir) return bridgePath();
+  const sep = dir.includes("\\") ? "\\" : "/";
+  return `${dir}${sep}bin${sep}${bridgeFileName()}`;
 }
 
-// Resolve candidate script paths for current platform dynamically
-async function resolveScriptCandidates(cfg) {
-  const platform = (typeof host !== "undefined" && host.platform) ? host.platform : "windows";
-  const scriptName = cfg.scriptName;
-  const candidates = [];
-
-  const baseDir = await queryBaseDir(cfg);
-  if (baseDir) {
-    if (platform === "windows") {
-      candidates.push(
-        `${baseDir}\\MyGo Music\\plugins\\discord-mygo-music-dev\\${scriptName}`,
-        `${baseDir}\\MyGo Music\\plugins\\discord-mygo-music\\${scriptName}`
-      );
-    } else if (platform === "darwin") {
-      candidates.push(
-        `${baseDir}/MyGo Music/plugins/discord-mygo-music-dev/${scriptName}`,
-        `${baseDir}/MyGo Music/plugins/discord-mygo-music/${scriptName}`
-      );
-    } else {
-      candidates.push(
-        `${baseDir}/MyGo Music/plugins/discord-mygo-music-dev/${scriptName}`,
-        `${baseDir}/MyGo Music/plugins/discord-mygo-music/${scriptName}`
-      );
-    }
-  }
-
-  // Relative candidate fallbacks
-  if (platform === "windows") {
-    candidates.push(
-      `plugins\\discord-mygo-music-dev\\${scriptName}`,
-      `plugins\\discord-mygo-music\\${scriptName}`,
-      scriptName
-    );
-  } else {
-    candidates.push(
-      `plugins/discord-mygo-music-dev/${scriptName}`,
-      `plugins/discord-mygo-music/${scriptName}`,
-      scriptName
-    );
-  }
-
-  return candidates;
-}
-
-async function ensureBridge(force = false) {
-  if (bridgeProcess && !force) return;
-
-  addLog("Ensuring Native Discord RPC Bridge is active...");
-  const cfg = getNativeConfig();
-  const clientId = (host.setting && host.setting("discordClientId")) ? host.setting("discordClientId") : DEFAULT_CLIENT_ID;
-  const isDebug = Boolean(
+function isDebugEnabled() {
+  return Boolean(
     host.setting && (
       host.setting("debugMode") === true ||
       host.setting("debugMode") === "true" ||
@@ -155,44 +78,47 @@ async function ensureBridge(force = false) {
       host.setting("debugMode") === 1
     )
   );
+}
 
-  const scriptCandidates = await resolveScriptCandidates(cfg);
+async function ensureBridge(force = false) {
+  if (bridgeProcess && !force) return;
 
-  for (const scriptPath of scriptCandidates) {
-    try {
-      addLog(`Spawning ${cfg.cmd} with: ${scriptPath} (Debug: ${isDebug ? "ENABLED" : "DISABLED"})`);
-      const args = cfg.makeArgs(scriptPath, clientId, isDebug);
+  addLog("Ensuring the Go Discord RPC bridge is active...");
+  const cfg = getNativeConfig();
+  const clientId = (host.setting && host.setting("discordClientId")) ? host.setting("discordClientId") : DEFAULT_CLIENT_ID;
+  const isDebug = isDebugEnabled();
+  const binaryPath = resolveBridgePath();
 
-      const proc = host.spawn(cfg.cmd, args);
-      bridgeProcess = proc;
-      activeBridgePath = scriptPath;
-      lastSpawnError = null;
-      addLog(`Native bridge process started successfully!`);
+  try {
+    addLog(`Spawning ${binaryPath} (Debug: ${isDebug ? "ENABLED" : "DISABLED"})`);
+    const proc = host.spawn(binaryPath, cfg.makeArgs(clientId, isDebug));
+    bridgeProcess = proc;
+    activeBridgePath = binaryPath;
+    lastSpawnError = null;
+    addLog("Go bridge process started successfully!");
 
-      // Read output stream into log buffer
-      (async () => {
-        try {
-          let line;
-          while ((line = await proc.readLine()) !== null) {
-            line = line.trim();
-            if (line) addLog(line);
-          }
-        } catch {}
-      })();
+    // Read output stream into log buffer
+    (async () => {
+      try {
+        let line;
+        while ((line = await proc.readLine()) !== null) {
+          line = line.trim();
+          if (line) addLog(line);
+        }
+      } catch {}
+    })();
 
-      proc.wait().then((code) => {
-        addLog(`Native bridge process exited with code ${code}.`);
-        bridgeProcess = null;
-      });
-      return;
-    } catch (err) {
-      if (/allowed|permission/i.test(err.message)) {
-        lastSpawnError = "Permission Denied: Allow process execution in Settings > Plugins";
-      } else {
-        lastSpawnError = `${cfg.cmd}: ${err.message}`;
-      }
-      addLog(`Spawn failed for ${scriptPath}: ${err.message}`);
+    proc.wait().then((code) => {
+      addLog(`Go bridge process exited with code ${code}.`);
+      bridgeProcess = null;
+    });
+  } catch (err) {
+    if (/allowed|permission/i.test(err.message)) {
+      lastSpawnError = "Permission Denied: Allow process execution in Settings > Plugins";
+    } else {
+      lastSpawnError = `${binaryPath}: ${err.message}`;
     }
+    addLog(`Spawn failed: ${err.message}`);
   }
 }
 
@@ -293,7 +219,7 @@ export async function browse({ page }) {
       {
         id: "dbg-bridge",
         name: "Bridge Background Process",
-        artists: [{ id: "", name: bridgeProcess ? `Running (${cfg.cmd})` : `Stopped / ${lastSpawnError || "Not running"}` }],
+        artists: [{ id: "", name: bridgeProcess ? `Running (${bridgePath()})` : `Stopped / ${lastSpawnError || "Not running"}` }],
         album: { id: "", name: bridgeProcess ? "ONLINE" : "OFFLINE", imageUrl: "" },
         duration: 0,
       },

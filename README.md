@@ -21,12 +21,12 @@ Runs out-of-the-box with **zero external dependencies**
 
 ## Features
 
-- **Zero-Dependency Native Architecture**: Uses built-in OS tools (PowerShell on Windows, Python 3 on Linux, Swift on macOS).
+- **One Go Bridge**: A single compiled binary for Windows, Linux, and macOS, using only the Go standard library. No PowerShell, Python, or Swift at runtime.
 - **Accurate Real-Time Timeline**: Invariant seekbar calculation prevents progress bar resets and jumping.
 - **Dynamic Buttons**:
   - **Listen on {Source}**: Direct link to YouTube Music, Spotify, NetEase, etc.
   - **Download MyGo Music**: Direct link to [https://music.egoist.dev/](https://music.egoist.dev/).
-- **Automatic Album Art**: High-resolution artwork display with automated NetEase Cloud Music fallback search.
+- **Automatic Album Art**: High-resolution artwork display, with a default icon when a track has none.
 
 ## Configuration
 
@@ -38,6 +38,23 @@ In **Settings > Plugins > Discord Rich Presence**:
 ## Documentation & Policies
 
 - **Privacy Policy**: See [PRIVACY.md](PRIVACY.md) for local IPC and data handling details.
+
+## Building the Bridge
+
+The bridge is Go, standard library only. Each release is one archive per platform
+and architecture — `dcmygom-<os>-<arch>.zip` — holding the whole plugin with that
+platform's bridge inside `bin/` (`dcmygom.exe` on Windows, `dcmygom` elsewhere).
+To build them all into `dist/`:
+
+```bash
+scripts/package.sh
+```
+
+For local development, build this machine's bridge into `bin/`:
+
+```bash
+scripts/build-bridge.sh
+```
 
 ## License
 

@@ -8,19 +8,9 @@
   "permissions": {
     "network": [],
     "process": [
-      "powershell.exe",
-      "powershell",
-      "python3",
-      "/usr/bin/python3",
-      "/usr/local/bin/python3",
-      "/opt/homebrew/bin/python3",
+      "bin/dcmygom*",
       "playerctl",
-      "/usr/bin/playerctl",
-      "swift",
-      "/usr/bin/swift",
-      "nowplaying-cli",
-      "/usr/local/bin/nowplaying-cli",
-      "/opt/homebrew/bin/nowplaying-cli"
+      "/usr/bin/playerctl"
     ]
   },
   "settings": [
