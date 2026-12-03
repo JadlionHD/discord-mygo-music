@@ -1,7 +1,6 @@
 # Discord Rich Presence for MyGo Music
 
-Unofficial **Discord Rich Presence (RPC)** plugin for [MyGo Music](https://github.com/egoist/mygo-music).  
-Runs out-of-the-box with **zero external dependencies**
+Unofficial **Discord Rich Presence (RPC)** plugin for [MyGo Music](https://github.com/egoist/mygo-music).
 
 ## Preview
 

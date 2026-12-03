@@ -7,6 +7,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"unsafe"
 )
@@ -40,6 +41,20 @@ func claimInstance() bool {
 func writePIDFile() (string, error) {
 	path := filepath.Join(os.TempDir(), "discord-mygo-music.pid")
 	return path, os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())), 0o644)
+}
+
+// readPIDFile answers the pid the last run left, or 0 if there's none to read.
+func readPIDFile() int {
+	path := filepath.Join(os.TempDir(), "discord-mygo-music.pid")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		return 0
+	}
+	return pid
 }
 
 func removePIDFile(path string) {

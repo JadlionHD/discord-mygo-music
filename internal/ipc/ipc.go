@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 )
 
 // The opcodes Discord's local socket uses.
@@ -22,6 +23,11 @@ const (
 // maxBody is more than any frame Discord sends, and keeps a corrupt length
 // from asking for a huge allocation.
 const maxBody = 8 << 20
+
+// writeTimeout bounds a frame's write. A pipe whose reader has stopped taking
+// what it is sent blocks the writer forever otherwise, which is how a shutdown
+// comes to hang after the presence was built but before the process exits.
+const writeTimeout = 2 * time.Second
 
 // Frame is one message from Discord.
 type Frame struct {
@@ -55,6 +61,11 @@ func Dial() (*Conn, string, error) {
 	return nil, "", lastErr
 }
 
+// deadliner is a connection that can bound how long a write may take. A named
+// pipe in overlapped mode answers it, so a Discord that stopped reading can't
+// hold the bridge; a connection that doesn't is written to as before.
+type deadliner interface{ SetWriteDeadline(time.Time) error }
+
 // Send writes a frame whose payload is marshalled as compact JSON.
 func (c *Conn) Send(opcode int32, payload any) error {
 	body, err := json.Marshal(payload)
@@ -66,6 +77,12 @@ func (c *Conn) Send(opcode int32, payload any) error {
 	binary.LittleEndian.PutUint32(header[4:8], uint32(len(body)))
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if d, ok := c.rw.(deadliner); ok {
+		if err := d.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+			return err
+		}
+		defer d.SetWriteDeadline(time.Time{})
+	}
 	if _, err := c.rw.Write(header[:]); err != nil {
 		return err
 	}

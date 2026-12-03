@@ -30,7 +30,11 @@ func fromSession(store *session.Store) *Playback {
 		return nil
 	}
 
-	start := time.Now().Unix() - int64(math.Round(pos))
+	// Where the track began: the moment the queue was written, less how far in
+	// it was then. Reading the clock now instead would move the start with every
+	// polling tick, which reads as a seek and sends the presence again and again.
+	written := playing.Written.Unix()
+	start := written - int64(math.Round(pos))
 	p := &Playback{
 		Title:     playing.Track.Name,
 		Artist:    playing.Track.ArtistLine(),

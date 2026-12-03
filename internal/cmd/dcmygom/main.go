@@ -69,9 +69,16 @@ func main() {
 	}
 
 	// A second bridge would fight the first over the presence, so the later one
-	// leaves; the one already running keeps following what plays.
+	// leaves; the one already running keeps following what plays. It says which
+	// one, as a bridge still running from an older session looks like nothing
+	// is happening: it holds the lock, and this one would be the silent second.
 	if !claimInstance() {
-		logf("Another bridge is already running; leaving the presence to it.")
+		if pid := readPIDFile(); pid != 0 {
+			logf("Another bridge is already running (pid %d); leaving the presence to it.", pid)
+			logf("Nothing shows because that process holds the lock. End it to take over: taskkill /PID %d /F", pid)
+		} else {
+			logf("Another bridge is already running; leaving the presence to it.")
+		}
 		return
 	}
 
@@ -213,7 +220,10 @@ func (b *bridge) tick(logf, debugf func(string, ...any)) {
 	if found := media.Now(b.store); found != nil && found.Title != "" {
 		b.missing = 0
 		metaKey := strings.Join([]string{found.Title, found.Artist, found.Album, found.Status}, "|")
-		seekChanged := absInt64(found.StartTime-b.lastStartSec) >= 2
+		// A source that knows where the track is says when it moved within
+		// itself. One that doesn't, as the media session, answers 0 and never
+		// reads as a seek, or every tick would send the presence again.
+		seekChanged := found.StartTime > 0 && absInt64(found.StartTime-b.lastStartSec) >= 2
 		if metaKey != b.lastMetaKey || (found.Status == media.Playing && seekChanged) {
 			b.lastMetaKey = metaKey
 			b.lastStartSec = found.StartTime
@@ -258,6 +268,11 @@ func (b *bridge) retry(logf, debugf func(string, ...any)) {
 	}
 }
 
+// seekThreshold is how far a track's start may move before it counts as a seek
+// rather than the same moment read again. Discord draws its progress bar from
+// whole seconds, so anything less doesn't show anyway.
+const seekThreshold = 2
+
 // clear takes the presence down, once, when playback stops.
 func (b *bridge) clear(logf func(string, ...any)) {
 	if b.lastActivityKey == "__cleared" {
@@ -288,23 +303,32 @@ func (b *bridge) update(pb media.Playback, logf, debugf func(string, ...any)) {
 		debugf("No session queue match for %q by %q (Active source: %s)", pb.Title, pb.Artist, activeSource)
 	}
 
-	// The timeline's start is pinned to where the track began, not to now, so
-	// that Discord's progress bar doesn't jump back to zero every tick.
-	if pb.StartTime == 0 && pb.Status != media.Paused {
-		trackKey := pb.Title + "|" + pb.Artist
-		now := time.Now().Unix()
-		if b.activeTrackKey == trackKey && b.activeStartTime > 0 &&
-			absInt64(now-int64(pb.Position)-b.activeStartTime) < 3 {
+	// The timeline's start is pinned to where the track began, so that Discord's
+	// progress bar counts on from one moment instead of being re-sent every tick.
+	// A source that knows the position moves the pin only when the track moved
+	// within itself, which is a seek.
+	trackKey := pb.Title + "|" + pb.Artist
+	if pb.Status != media.Paused {
+		switch {
+		case pb.StartTime > 0 && b.activeTrackKey == trackKey && b.activeStartTime > 0 &&
+			absInt64(pb.StartTime-b.activeStartTime) < seekThreshold:
+			// The source agrees with the pin, within what a paused instant of
+			// clock skew explains: keep it, and the presence goes unsent.
 			pb.StartTime = b.activeStartTime
-		} else {
-			pb.StartTime = now - int64(pb.Position)
+		case pb.StartTime > 0:
+			// The source says where the start is, and it moved: a new track, or
+			// a seek.
+		case b.activeTrackKey == trackKey && b.activeStartTime > 0:
+			pb.StartTime = b.activeStartTime
+		default:
+			pb.StartTime = time.Now().Unix() - int64(pb.Position)
 		}
-	}
-	if pb.Status != media.Paused && pb.StartTime > 0 {
-		b.activeTrackKey = pb.Title + "|" + pb.Artist
-		b.activeStartTime = pb.StartTime
-	} else if pb.Status == media.Paused {
-		b.activeTrackKey = pb.Title + "|" + pb.Artist
+		if pb.Duration > 0 {
+			pb.EndTime = pb.StartTime + int64(pb.Duration)
+		}
+		b.activeTrackKey, b.activeStartTime = trackKey, pb.StartTime
+	} else {
+		b.activeTrackKey = trackKey
 	}
 
 	activity, key, ok := presence.Build(pb, details, matched, activeSource)
@@ -350,7 +374,13 @@ func (b *bridge) update(pb media.Playback, logf, debugf func(string, ...any)) {
 }
 
 func (b *bridge) sendActivity(activity *presence.Activity) error {
-	if b.conn == nil {
+	return b.sendActivityOn(b.conn, activity)
+}
+
+// sendActivityOn sends the activity over conn, which the caller holds, so the
+// shutdown can use the connection it took while the loop keeps its own.
+func (b *bridge) sendActivityOn(conn *ipc.Conn, activity *presence.Activity) error {
+	if conn == nil {
 		return fmt.Errorf("Discord IPC is not connected")
 	}
 	frame := map[string]any{
@@ -368,23 +398,47 @@ func (b *bridge) sendActivity(activity *presence.Activity) error {
 			}
 		}
 	}
-	return b.conn.Send(ipc.OpFrame, frame)
+	return conn.Send(ipc.OpFrame, frame)
 }
 
 // shutdown takes the presence down and hangs up, so Discord doesn't keep
-// showing a track nothing plays.
+// showing a track nothing plays. It finishes within shutdownBudget whatever the
+// socket does: a console closing gives a process a few seconds before Windows
+// ends it, and a write to a pipe whose reader stopped would wait forever.
 func (b *bridge) shutdown(logf func(string, ...any)) {
 	logf("Shutting down the bridge (clearing Discord presence)...")
-	if b.conn != nil && b.handshaked {
-		if err := b.sendActivity(nil); err != nil {
+
+	// The connection is taken once: the final frame is written from another
+	// goroutine while this one may give up and hang up.
+	conn, handshaked := b.conn, b.handshaked
+	b.conn = nil
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if conn == nil || !handshaked {
+			return
+		}
+		if err := b.sendActivityOn(conn, nil); err != nil {
 			logf("Could not clear the presence: %v", err)
 		}
 		time.Sleep(60 * time.Millisecond)
-		b.conn.Close()
-		b.conn = nil
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(shutdownBudget):
+		logf("Discord did not take the last frame in %s; hanging up anyway", shutdownBudget)
+	}
+
+	if conn != nil {
+		conn.Close()
 	}
 	logf("Bridge shutdown complete.")
 }
+
+// shutdownBudget is how long the last frame may take before the bridge hangs up.
+const shutdownBudget = 2500 * time.Millisecond
 
 // listenURL is the track's own page, which is the first button when there is
 // one: the second is always the download.

@@ -7,7 +7,7 @@ This document is the authoritative technical reference for AI assistants and dev
 ## 1. Core Architecture & Philosophy
 
 - **One Go Bridge**: A single Go binary (`bin/dcmygom-<os>-<arch>`) follows what MyGo Music plays and keeps a Discord activity in step. It replaces the earlier per-platform helper scripts (PowerShell, Python 3, Swift) with one implementation.
-- **No External Dependencies**: The bridge uses only the Go standard library. No `npm`, `pip`, `go get` modules, or third-party packages.
+- **Three Vendored Dependencies**: `gopkg.in/natefinch/npipe.v2` for Windows named pipes in overlapped mode (syscall stubs for `amd64` and `386` only, so `ipc_windows_file.go` keeps `windows/arm64` on the plain file API), and `github.com/saltosystems/winrt-go` with `github.com/go-ole/go-ole` for reading Windows' media session. The latter is pure Go (`syscall.SyscallN`), so `CGO_ENABLED=0` still holds. Nothing else is added to the standard library.
 - **No Runtime Required**: The bridge is a compiled binary shipped in the plugin. The plugin itself still runs in MyGo's JavaScript runtime (`index.js`), which only spawns the binary.
 - **Local IPC Only**: Direct named-pipe (Windows) or Unix-domain-socket (Linux, macOS) communication with the local Discord client.
 - **Static Builds Only**: Every platform target is built with `CGO_ENABLED=0`, so the same source builds on any machine without a toolchain for the target.
@@ -45,24 +45,32 @@ own convention — `bin/dcmygom.exe` on Windows, `bin/dcmygom` on Linux and macO
 and `index.js` picks it from `host.platform`. Nothing else differs in how the
 plugin finds it, so each release archive is self-contained.
 
-### Windows (`internal/cmd/dcmygom`, `internal/ipc/ipc_windows.go`)
-- **Discord IPC**: `os.OpenFile` on `\\.\pipe\discord-ipc-0` … `-9`.
-- **Media**: the queue MyGo writes to `%APPDATA%\MyGo Music\session.json`.
+### Windows (`internal/cmd/dcmygom`, `internal/ipc/ipc_windows.go`, `internal/media/gsmtc_windows.go`)
+- **Discord IPC**: named pipes `\\.\pipe\discord-ipc-0` … `-9` through `npipe`.
+- **Media**: Windows' media session (WinRT GSMTC) for the track, artist, album
+  and pause, which changes the instant a track does; the queue MyGo writes to
+  `%APPDATA%\MyGo Music\session.json` for what only it has — where the track is,
+  its page and its artwork.
 - **Single instance**: a named mutex (`Local\discord-mygo-music-bridge`), released by the kernel even after a kill.
 
-### Linux (`cmd/dcmygom`, `internal/ipc/ipc_unix.go`, `internal/media/playerctl_linux.go`)
+### Linux (`internal/cmd/dcmygom`, `internal/ipc/ipc_unix.go`, `internal/media/playerctl_linux.go`)
 - **Discord IPC**: `net.Dial("unix", ...)` on `$XDG_RUNTIME_DIR/discord-ipc-*`, then `/tmp`.
 - **Media**: MPRIS2 through `playerctl metadata`, falling back to `~/.config/MyGo Music/session.json`.
 - **Single instance**: `flock` on `/tmp/discord-mygo-music.lock`.
 
-### macOS (`cmd/dcmygom`, `internal/ipc/ipc_unix.go`)
+### macOS (`internal/cmd/dcmygom`, `internal/ipc/ipc_unix.go`)
 - **Discord IPC**: `net.Dial("unix", ...)` on `$TMPDIR/discord-ipc-*`, then `/tmp`.
 - **Media**: the queue MyGo writes to `~/Library/Application Support/MyGo Music/session.json`.
 - **Single instance**: `flock` on `$TMPDIR/discord-mygo-music.lock`.
 
-> Windows/macOS do not yet bind a native system media session (WinRT GSMTC,
-> MediaRemote). They follow the queue MyGo writes, which is what the plugin
-> needs; a system media session would add sub-second detection but no new data.
+> MyGo writes `session.json` only every 30 seconds (`sessionEvery` in its
+> `internal/app/session.go`), so the queue alone makes a track change lag by up
+> to half a minute. GSMTC is what makes Windows instant. The session's position
+> is always 0 — MyGo doesn't publish it — so `timestamps` still come from the
+> queue, and the bridge pins the start rather than reading the clock each tick.
+>
+> macOS has no equivalent binding here (MediaRemote); it follows the queue, and
+> a track change shows at the next write.
 
 ---
 
@@ -137,7 +145,7 @@ When a track begins playing, a media session may signal before `session.json` is
 
 1. **Development Directory**: All development occurs in `discord-mygo-music-dev`. Never modify `discord-mygo-music` (production) unless explicitly instructed by the user to sync.
 2. **Locales Protection**: Never modify or delete files inside `locales/` (`en.json`, `en-US.json`, `id.json`, `id-ID.json`).
-3. **No External Dependencies**: Never add `npm`, `pip`, or Go modules beyond the standard library.
+3. **No External Dependencies**: Never add `npm`, `pip`, or Go modules beyond the standard library, except `gopkg.in/natefinch/npipe.v2` for Windows pipes and `github.com/saltosystems/winrt-go` (with its `go-ole` dep) for Windows media sessions. Any build-tag split they need must keep all six release targets compiling.
 4. **Single-Instance Guarantee**: The bridge must keep one instance per machine with an OS-held lock (named mutex or `flock`), never by killing a PID read from a file. A pid file is a note only.
 5. **One Bridge Path**: `index.js` always spawns `bin/dcmygom.exe` on Windows and `bin/dcmygom` elsewhere. The extension is the only thing that follows the platform; never reintroduce per-platform folders or loader branches.
 6. **Self-Contained Releases**: each release archive (`dcmygom-<os>-<arch>.zip`) holds the whole plugin — `plugin.json`, `index.js`, `locales/`, `assets/`, the docs, and that platform's bridge in `bin/` — with the manifest at the archive root. MyGo's installer picks the asset whose name holds its `GOOS` and `GOARCH`, so the name must keep that form, and the bridge must keep its executable bit in the archive.
@@ -164,6 +172,10 @@ Discord RPC rejects payloads with Code `4000` if constraints are violated. `inte
 
 ### Graceful Shutdown (Ctrl+C & Process Exit)
 The bridge catches `os.Interrupt`/`SIGTERM` and, in a `defer`-style path, sends `SET_ACTIVITY` with `activity: null`, flushes and closes the socket, and removes the pid file, so Discord clears presence instantly on exit.
+
+- **The write must be bounded.** On Windows a write to a pipe whose reader stopped blocks forever, which hung the process exactly after `Shutting down the bridge...`. Windows named pipes go through `npipe` in overlapped mode, so `ipc.Conn.Send` sets a 2 s write deadline.
+- **Shutdown is bounded regardless.** `shutdown` writes the final frame in a goroutine and gives up after `shutdownBudget` (2.5 s), because a console closing gives the process only a few seconds before Windows ends it. It then hangs up and logs `Bridge shutdown complete.`.
+- **`windows/arm64` uses the file API.** `npipe` ships syscall stubs for `amd64` and `386` only; `ipc_windows_file.go` keeps that target building, which is why the six-target cross-compile is part of verification.
 
 ---
 
