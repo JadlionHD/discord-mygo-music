@@ -44,8 +44,9 @@ When active, the plugin temporarily reads the following playback metadata from M
 ## 4. System Permissions
 
 The plugin requests only the minimum operating system permissions necessary to function:
+
 - **Process Execution**: Spawns your operating system's native runner (`powershell.exe` on Windows, `python3` on Linux, `swift` on macOS) to establish the local IPC connection to Discord.
-- **Network Permissions**: Restricted exclusively to public CDN endpoints (`raw.githubusercontent.com` for the default icon and `music.163.com` for fallback artwork).
+- **Network Permissions**: Restricted exclusively to public CDN endpoints (`raw.githubusercontent.com` for the default icon).
 
 ---
 
